@@ -5,14 +5,16 @@ from __future__ import annotations
 import base64
 import json
 import shutil
-import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
-from gi.repository import GLib
+try:
+    from gi.repository import GLib
+except Exception:  # pragma: no cover - non-GTK platforms (e.g. Windows WebView2)
+    GLib = None  # type: ignore[assignment]
 
 from . import APP_NAME, APP_VERSION, DEVELOPER, TAGLINE
 from .cookies import installed_browsers, prepare as prepare_cookies
@@ -29,7 +31,7 @@ from .link_analyzer import (
 )
 from .models import AppSettings, DownloadItem, GrabbedItem
 from .net_utils import sanitize_filename
-from .platform_utils import open_path
+from .platform_utils import open_path, open_url
 from .torrent_engine import analyze_torrent_source, detect_torrent_engines
 from .updater import check_package_updates, get_installed_versions, update_packages
 from .web_capture import detect_capture_browsers
@@ -101,8 +103,19 @@ class Bridge:
         except OSError:
             return {"disk_free_bytes": 0, "disk_total_bytes": 0}
 
+    def _call_ui(self, fn: Any, *args: Any) -> None:
+        """Schedule a callable on the active UI shell's main thread (GTK or WebView2)."""
+        dispatcher = getattr(self.window, "call_on_ui_thread", None)
+        if callable(dispatcher):
+            dispatcher(fn, *args)
+            return
+        if GLib is not None:
+            GLib.idle_add(fn, *args)
+            return
+        fn(*args)
+
     def emit_event(self, event_name: str, payload: Any) -> None:
-        """Send an asynchronous event to the frontend on the GTK main thread."""
+        """Send an asynchronous event to the frontend on the UI main thread."""
         if getattr(self, "_shutting_down", False):
             return
         serialized = json.dumps(payload, ensure_ascii=False)
@@ -110,7 +123,7 @@ class Bridge:
             f"window.AetherBridge && window.AetherBridge.onEvent("
             f"{json.dumps(event_name)}, {serialized});"
         )
-        GLib.idle_add(self.window.eval_js, js)
+        self._call_ui(self.window.eval_js, js)
 
     def _reply(self, req_id: str | None, ok: bool, data: Any = None, error: str | None = None) -> None:
         if not req_id or getattr(self, "_shutting_down", False):
@@ -119,7 +132,7 @@ class Bridge:
             f"window.AetherBridge && window.AetherBridge.onResponse("
             f"{json.dumps(req_id)}, {json.dumps(ok)}, {json.dumps(data)}, {json.dumps(error)});"
         )
-        GLib.idle_add(self.window.eval_js, js)
+        self._call_ui(self.window.eval_js, js)
 
     def shutdown(self) -> None:
         """Stop accepting new UI events and shut down background link analysis workers."""
@@ -205,7 +218,7 @@ class Bridge:
                         err_hint = match_d.error
             use_hidden = hidden_req and should_use_hidden_first(cap_url, err_hint)
             if hasattr(self.window, "open_capture_window"):
-                GLib.idle_add(
+                self._call_ui(
                     lambda: self.window.open_capture_window(
                         cap_url,
                         save_dir=str(payload.get("save_dir") or self.settings.download_dir),
@@ -221,7 +234,7 @@ class Bridge:
 
         if action == "capture_clear_session":
             if hasattr(self.window, "clear_capture_session"):
-                GLib.idle_add(
+                self._call_ui(
                     lambda: self.window.clear_capture_session(
                         callback=lambda: self._reply(req_id, True, {"cleared": True})
                     )
@@ -233,21 +246,21 @@ class Bridge:
 
         if action == "quit_app" or action == "window_close":
             self._reply(req_id, True, {})
-            GLib.idle_add(self.window.window_close)
+            self._call_ui(self.window.window_close)
             return
 
         if action == "window_minimize":
-            GLib.idle_add(self.window.window_minimize)
+            self._call_ui(self.window.window_minimize)
             self._reply(req_id, True, {})
             return
 
         if action == "window_toggle_maximize":
-            GLib.idle_add(self.window.window_toggle_maximize)
+            self._call_ui(self.window.window_toggle_maximize)
             self._reply(req_id, True, {})
             return
 
         if action == "window_begin_drag":
-            GLib.idle_add(self.window.window_begin_drag)
+            self._call_ui(self.window.window_begin_drag)
             self._reply(req_id, True, {})
             return
 
@@ -256,7 +269,7 @@ class Bridge:
             x2 = float(payload.get("x2", 0))
             y1 = float(payload.get("y1", 0))
             y2 = float(payload.get("y2", 0))
-            GLib.idle_add(self.window.set_drag_region, x1, x2, y1, y2)
+            self._call_ui(self.window.set_drag_region, x1, x2, y1, y2)
             self._reply(req_id, True, {})
             return
 
@@ -637,9 +650,9 @@ class Bridge:
                 self.db.save_settings(new_settings)
                 self.downloader.update_settings(new_settings)
             if theme_changed:
-                GLib.idle_add(self.window.set_theme_bg, new_settings.theme)
+                self._call_ui(self.window.set_theme_bg, new_settings.theme)
             if not prev_clip_mon and new_settings.clipboard_monitor and hasattr(self.window, "seed_clipboard_monitor"):
-                GLib.idle_add(self.window.seed_clipboard_monitor)
+                self._call_ui(self.window.seed_clipboard_monitor)
             bt_info = detect_torrent_engines(new_settings.torrent_engine)
             cap_info = detect_capture_browsers(new_settings.capture_browser)
             engines_info = get_engine_status(new_settings.torrent_engine)
@@ -695,11 +708,7 @@ class Bridge:
             ext_url = str(payload.get("url") or "").strip()
             if not ext_url.lower().startswith(("http://", "https://")):
                 raise ValueError("Only http:// or https:// URLs can be opened in browser")
-            opener = shutil.which("xdg-open") or shutil.which("gio")
-            if not opener:
-                raise RuntimeError("No browser launcher found (xdg-open missing)")
-            cmd = [opener, "open", ext_url] if Path(opener).name == "gio" else [opener, ext_url]
-            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            open_url(ext_url)
             return {"ok": True}
 
         if action == "get_engines":
@@ -896,7 +905,7 @@ class Bridge:
                     and (instant or self.settings.auto_open_capture)
                 ):
                     target_gate = gate_item or error_items[0]
-                    GLib.idle_add(
+                    self._call_ui(
                         lambda tg=target_gate: self._auto_open_capture_if_idle(
                             tg.url,
                             tg.save_dir,

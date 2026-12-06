@@ -261,6 +261,10 @@ class AetherWindow(Gtk.ApplicationWindow):
         self.webview.set_background_color(bg)
         return False
 
+    def call_on_ui_thread(self, fn: Callable[..., object], *args: object) -> None:
+        """Schedule a callable on the GTK main loop."""
+        GLib.idle_add(fn, *args)
+
     def eval_js(self, script: str) -> bool:
         """Evaluate JavaScript on the WebView (must run on GTK main thread)."""
         try:

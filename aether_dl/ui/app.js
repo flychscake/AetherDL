@@ -1,5 +1,5 @@
 /* ============================================================================
-   AetherDL Frontend Controller & Native WebKitGTK6 Bridge
+   AetherDL Frontend Controller & Native WebView Bridge (WebKitGTK6 / WebView2)
    ============================================================================ */
 
 (() => {
@@ -8,18 +8,69 @@
   // ---------------- Native Bridge Client ----------------
   let reqSeq = 1;
   const pending = new Map();
+  const outboundQueue = [];
+  let bridgeReady = false;
+
+  function sendBridgeRaw(msg) {
+    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.aether) {
+      window.webkit.messageHandlers.aether.postMessage(msg);
+      return true;
+    }
+    if (window.pywebview && window.pywebview.api && typeof window.pywebview.api.post_message === "function") {
+      window.pywebview.api.post_message(msg);
+      return true;
+    }
+    if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === "function") {
+      window.chrome.webview.postMessage(msg);
+      return true;
+    }
+    return false;
+  }
+
+  function flushOutboundQueue() {
+    if (!outboundQueue.length) return;
+    while (outboundQueue.length) {
+      const next = outboundQueue[0];
+      if (!sendBridgeRaw(next.msg)) return;
+      outboundQueue.shift();
+    }
+    bridgeReady = true;
+  }
+
+  window.addEventListener("pywebviewready", () => {
+    bridgeReady = true;
+    flushOutboundQueue();
+  });
 
   function callBackend(action, payload = {}) {
     return new Promise((resolve, reject) => {
       const reqId = `req_${reqSeq++}`;
       pending.set(reqId, { resolve, reject });
       const msg = JSON.stringify({ reqId, action, payload });
-      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.aether) {
-        window.webkit.messageHandlers.aether.postMessage(msg);
-      } else {
-        pending.delete(reqId);
-        reject(new Error("Native WebKit bridge unavailable"));
+      if (sendBridgeRaw(msg)) {
+        bridgeReady = true;
+        return;
       }
+      // On Windows WebView2 (pywebview), DOMContentLoaded can fire just before
+      // pywebviewready injects window.pywebview.api; buffer briefly until ready.
+      if (!bridgeReady) {
+        outboundQueue.push({ reqId, msg });
+        window.setTimeout(() => {
+          flushOutboundQueue();
+          const idx = outboundQueue.findIndex((item) => item.reqId === reqId);
+          if (idx !== -1) {
+            outboundQueue.splice(idx, 1);
+            const entry = pending.get(reqId);
+            if (entry) {
+              pending.delete(reqId);
+              entry.reject(new Error("Native desktop bridge unavailable"));
+            }
+          }
+        }, 5000);
+        return;
+      }
+      pending.delete(reqId);
+      reject(new Error("Native desktop bridge unavailable"));
     });
   }
 

@@ -43,7 +43,14 @@ from .net_utils import (
     parse_content_disposition,
     sanitize_filename,
 )
-from .platform_utils import detect_js_runtimes, find_7z, find_unrar, has_ffmpeg
+from .platform_utils import (
+    detect_js_runtimes,
+    find_7z,
+    find_bsdtar,
+    find_unrar,
+    has_ffmpeg,
+    subprocess_background_kwargs,
+)
 from .quotas import QuotaTracker, host_key_from_url
 from .torrent_engine import create_torrent_backend, has_torrent_engine, resolve_torrent_engine_id
 
@@ -550,6 +557,44 @@ def _safe_extract_tar(archive_path: Path, dest_dir: Path) -> None:
             tf.extractall(dest_dir)
 
 
+_O_BINARY = getattr(os, "O_BINARY", 0)
+_HAS_PWRITE = hasattr(os, "pwrite")
+_HAS_PREAD = hasattr(os, "pread")
+
+
+def _pwrite_fd(fd: int, data: bytes, offset: int, io_lock: threading.Lock) -> int:
+    """Positioned write: uses os.pwrite on POSIX and locked lseek+write on Windows."""
+    view = memoryview(data)
+    if _HAS_PWRITE:
+        total = 0
+        while total < len(view):
+            n = os.pwrite(fd, view[total:], offset + total)
+            if n <= 0:
+                raise OSError("Short pwrite")
+            total += n
+        return total
+    with io_lock:
+        os.lseek(fd, offset, os.SEEK_SET)
+        total = 0
+        while total < len(view):
+            n = os.write(fd, view[total:])
+            if n <= 0:
+                raise OSError("Short write")
+            total += n
+        return total
+
+
+def _pread_fd(fd: int, size: int, offset: int, io_lock: threading.Lock) -> bytes:
+    """Positioned read: uses os.pread on POSIX and locked lseek+read on Windows."""
+    if size <= 0:
+        return b""
+    if _HAS_PREAD:
+        return os.pread(fd, size, offset)
+    with io_lock:
+        os.lseek(fd, offset, os.SEEK_SET)
+        return os.read(fd, size)
+
+
 def _run_extractor_cmd(
     cmd: list[str],
     *,
@@ -561,7 +606,7 @@ def _run_extractor_cmd(
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
-        start_new_session=True,
+        **subprocess_background_kwargs(detached=True),
     )
     if register_proc:
         register_proc(proc)
@@ -629,7 +674,7 @@ def extract_archive(
 
     candidates = (clean_pwds + [""]) if is_encrypted else ([""] + clean_pwds)
     sevenz = find_7z()
-    bsdtar_bin = shutil.which("bsdtar")
+    bsdtar_bin = find_bsdtar()
     last_exc: Exception | None = None
 
     def _run_bsdtar(pw: str) -> None:
@@ -3070,7 +3115,8 @@ class DownloadManager:
         part_path.parent.mkdir(parents=True, exist_ok=True)
         if cancel_ev.is_set():
             raise _DownloadCancelled()
-        fd = os.open(str(part_path), os.O_CREAT | os.O_RDWR, 0o644)
+        fd = os.open(str(part_path), os.O_CREAT | os.O_RDWR | _O_BINARY, 0o644)
+        fd_io_lock = threading.Lock()
         try:
             current_size = os.fstat(fd).st_size
             if current_size != total_bytes:
@@ -3227,7 +3273,7 @@ class DownloadManager:
                                             if chunk_stop():
                                                 return
 
-                                            os.pwrite(fd, data, pos)
+                                            _pwrite_fd(fd, data, pos, fd_io_lock)
                                             prev_pos = pos
                                             pos += len(data)
 
@@ -3259,9 +3305,9 @@ class DownloadManager:
                                         if head_ready:
                                             mc_tail_done[0] = True
                                             try:
-                                                head_sample = os.pread(fd, min(8192, total_bytes), 0)
+                                                head_sample = _pread_fd(fd, min(8192, total_bytes), 0, fd_io_lock)
                                                 tail_len = min(65536, total_bytes)
-                                                tail_sample = os.pread(fd, tail_len, max(0, total_bytes - tail_len))
+                                                tail_sample = _pread_fd(fd, tail_len, max(0, total_bytes - tail_len), fd_io_lock)
                                                 self._check_incoming_archive_bytes(
                                                     download_id, head_sample, tail_bytes=tail_sample, total_bytes=total_bytes
                                                 )
@@ -3519,7 +3565,8 @@ class DownloadManager:
                             and ar_allows_probe
                         )
 
-                        fd = os.open(str(part_path), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o644)
+                        fd = os.open(str(part_path), os.O_CREAT | os.O_RDWR | os.O_TRUNC | _O_BINARY, 0o644)
+                        fd_io_lock = threading.Lock()
                         state_lock = threading.Lock()
                         meter = SpeedMeter()
                         chunks: list[dict[str, int]] = [
@@ -3559,9 +3606,9 @@ class DownloadManager:
                                     return
                                 tail_checked[0] = True
                             try:
-                                head_sample = os.pread(fd, min(8192, total_bytes), 0)
+                                head_sample = _pread_fd(fd, min(8192, total_bytes), 0, fd_io_lock)
                                 tail_len = min(65536, total_bytes)
-                                tail_sample = os.pread(fd, tail_len, max(0, total_bytes - tail_len))
+                                tail_sample = _pread_fd(fd, tail_len, max(0, total_bytes - tail_len), fd_io_lock)
                                 self._check_incoming_archive_bytes(
                                     download_id, head_sample, tail_bytes=tail_sample, total_bytes=total_bytes
                                 )
@@ -3649,7 +3696,7 @@ class DownloadManager:
                                                         self._limiter.consume(len(data_w), worker_stop)
                                                         if worker_stop():
                                                             return
-                                                        os.pwrite(fd, data_w, pos)
+                                                        _pwrite_fd(fd, data_w, pos, fd_io_lock)
                                                         pos += len(data_w)
                                                         with state_lock:
                                                             c["current"] = pos
@@ -3794,7 +3841,7 @@ class DownloadManager:
                                                 self._limiter.consume(len(data_p), worker_stop)
                                                 if worker_stop():
                                                     return
-                                                os.pwrite(fd, data_p, pos_p)
+                                                _pwrite_fd(fd, data_p, pos_p, fd_io_lock)
                                                 pos_p += len(data_p)
                                                 with state_lock:
                                                     tail_c["current"] = pos_p
@@ -3893,7 +3940,7 @@ class DownloadManager:
                                     self._limiter.consume(len(data0), worker_stop)
                                     if worker_stop():
                                         break
-                                    os.pwrite(fd, data0, pos0)
+                                    _pwrite_fd(fd, data0, pos0, fd_io_lock)
                                     prev_pos0 = pos0
                                     pos0 += len(data0)
                                     if not head_checked[0] and prev_pos0 < 8192:

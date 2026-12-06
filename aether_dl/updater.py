@@ -16,6 +16,8 @@ from typing import Any, Callable
 
 import httpx
 
+from .platform_utils import subprocess_background_kwargs
+
 
 MANAGED_PACKAGES: list[dict[str, str]] = [
     {
@@ -104,7 +106,13 @@ def _detect_system_deno_version() -> str | None:
     if not deno_bin:
         return None
     try:
-        proc = subprocess.run([deno_bin, "--version"], capture_output=True, text=True, timeout=3)
+        proc = subprocess.run(
+            [deno_bin, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            **subprocess_background_kwargs(detached=False),
+        )
         if proc.returncode == 0:
             m = re.search(r"deno\s+(\d+\.\d+\.\d+)", proc.stdout)
             if m:
@@ -135,6 +143,7 @@ def get_installed_versions() -> dict[str, str | None]:
             text=True,
             timeout=6,
             check=True,
+            **subprocess_background_kwargs(detached=False),
         )
         parsed = json.loads(proc.stdout.strip())
         if isinstance(parsed, dict):
@@ -316,6 +325,7 @@ def update_packages(package_names: list[str]) -> dict[str, Any]:
                 capture_output=True,
                 text=True,
                 timeout=180,
+                **subprocess_background_kwargs(detached=False),
             )
         except (subprocess.TimeoutExpired, OSError) as exc:
             check_res = check_package_updates()

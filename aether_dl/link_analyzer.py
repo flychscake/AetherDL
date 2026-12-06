@@ -42,7 +42,7 @@ from .net_utils import (
     probe_http,
     sanitize_filename,
 )
-from .platform_utils import detect_js_runtimes, find_7z, find_unrar
+from .platform_utils import detect_js_runtimes, find_7z, find_tool, find_unrar, subprocess_background_kwargs
 
 try:
     import yt_dlp
@@ -1703,14 +1703,24 @@ def get_engine_status(preferred_torrent_engine: str = "auto") -> list[dict[str, 
         ("unrar", "UnRAR Extractor", "Auto-extracting .rar archives"),
         ("unzip", "Info-ZIP Extractor", "Fast .zip archive fallback"),
     ):
-        path = find_7z() if binary == "7z" else find_unrar() if binary == "unrar" else shutil.which(binary)
+        path = (
+            find_7z()
+            if binary == "7z"
+            else find_unrar()
+            if binary == "unrar"
+            else find_tool(binary)
+        )
         version = "Missing"
         if path:
             version = "Installed"
             if binary == "ffmpeg":
                 try:
                     out = subprocess.check_output(
-                        [path, "-version"], text=True, stderr=subprocess.STDOUT, timeout=2
+                        [path, "-version"],
+                        text=True,
+                        stderr=subprocess.STDOUT,
+                        timeout=2,
+                        **subprocess_background_kwargs(detached=False),
                     )
                     first_line = out.splitlines()[0] if out else ""
                     if first_line:

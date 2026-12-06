@@ -1,4 +1,5 @@
-# PyGObject (GTK4, WebKitGTK 6.0) must come from your distro packages.
+# Linux: PyGObject (GTK4, WebKitGTK 6.0) comes from your distro packages.
+# Windows: Edge WebView2 is driven via pywebview (installed automatically below).
 yt-dlp
 yt-dlp-ejs
 deno
@@ -6,3 +7,4 @@ httpx
 beautifulsoup4
 lxml
 cryptography
+pywebview>=5.1; sys_platform == "win32"

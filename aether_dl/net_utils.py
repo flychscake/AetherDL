@@ -70,8 +70,15 @@ def _truncate_utf8_filename(name: str, max_bytes: int = 240) -> str:
     return (trimmed_stem or "file") + suffix
 
 
+_WINDOWS_RESERVED_NAMES = frozenset({
+    "con", "prn", "aux", "nul",
+    *(f"com{i}" for i in range(1, 10)),
+    *(f"lpt{i}" for i in range(1, 10)),
+})
+
+
 def sanitize_filename(name: str, fallback: str = "download", *, unquote_name: bool = True) -> str:
-    """Make a filename safe for Linux filesystems without dropping extensions."""
+    """Make a filename safe for Linux and Windows filesystems without dropping extensions."""
     raw = unquote(name) if unquote_name else str(name)
     cleaned = re.sub(r"[\x00-\x1f\x7f]+", "", raw).strip()
     cleaned = cleaned.split("/")[-1].split("\\")[-1]
@@ -79,6 +86,8 @@ def sanitize_filename(name: str, fallback: str = "download", *, unquote_name: bo
     cleaned = cleaned.strip(" .")
     if not cleaned:
         return fallback
+    if cleaned.split(".", 1)[0].lower() in _WINDOWS_RESERVED_NAMES:
+        cleaned = f"_{cleaned}"
     return _truncate_utf8_filename(cleaned, max_bytes=240)
 
 

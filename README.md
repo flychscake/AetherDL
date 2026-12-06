@@ -4,13 +4,14 @@
 
 # AetherDL
 
-**A modern Liquid Glass universal download manager for Linux.**  
+**A modern Liquid Glass universal download manager for Linux & Windows.**  
 *Multi-chunk HTTP/HTTPS & FTP • `yt-dlp` 4K/Audio • Multi-Backend BitTorrent • Native MEGA AES-CTR • 30+ File Hosters • 5 Debrid Providers • In-App Browser Capture*
 
 [![Latest Release](https://img.shields.io/github/v/release/N3K0CH1/AetherDL?style=for-the-badge&color=38bdf8&labelColor=0f172a)](https://github.com/N3K0CH1/AetherDL/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/N3K0CH1/AetherDL/ci.yml?branch=main&style=for-the-badge&label=Tests&labelColor=0f172a)](https://github.com/N3K0CH1/AetherDL/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/github/license/N3K0CH1/AetherDL?style=for-the-badge&color=818cf8&labelColor=0f172a)](LICENSE)
 [![Platform: Linux](https://img.shields.io/badge/Linux-GTK4%20%2B%20WebKitGTK%206.0-34d399?style=for-the-badge&labelColor=0f172a)](#desktop-environments--requirements)
+[![Platform: Windows](https://img.shields.io/badge/Windows-Edge%20WebView2-0ea5e9?style=for-the-badge&labelColor=0f172a)](#option-d--windows-1011-edge-webview2)
 [![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-f472b6?style=for-the-badge&labelColor=0f172a)](#running-from-source)
 
 [Features](#highlights) • [Screenshots](#screenshots) • [Installation](#installation) • [Engines & Hosters](#supported-engines--protocols) • [Shortcuts](#keyboard-shortcuts) • [Changelog](CHANGELOG.md)
@@ -126,6 +127,20 @@ To build shareable `.run` and `.tar.gz` release packages locally:
 ./scripts/build-release.sh
 ```
 
+### Option D — Windows 10/11 (Edge WebView2)
+
+AetherDL runs natively on Windows using **Microsoft Edge WebView2** via `pywebview` (no GTK4 or MSYS2 required):
+
+```powershell
+git clone https://github.com/N3K0CH1/AetherDL.git
+cd AetherDL
+powershell -ExecutionPolicy Bypass -File install-windows.ps1
+.\run.bat
+```
+
+- Uses the built-in Windows 10/11 **Edge WebView2** runtime with frameless Windows 11 rounded corners, native Win32 drag/snap, clipboard watcher, file/folder dialogs, and toast notifications.
+- Automatically detects Windows browser profiles (Edge, Chrome, Brave, Firefox, Vivaldi, Opera) for cookie import & CDP capture, plus `tar.exe` (Windows built-in libarchive), `7-Zip`, `WinRAR`, `ffmpeg`, `aria2c`, `qBittorrent`, and `Transmission`.
+
 ---
 
 ## Supported Engines & Protocols
@@ -156,8 +171,9 @@ To build shareable `.run` and `.tar.gz` release packages locally:
 
 AetherDL runs natively on **GNOME**, **KDE Plasma**, **Hyprland**, **Sway**, **COSMIC**, **Cinnamon**, and **XFCE** (Wayland & X11). The frameless window provides native edge resizing, titlebar dragging, and `dev.n3k0ch1.AetherDL` icon/app-ID matching.
 
-- **Required:** Python 3.9+, PyGObject (`gi`), GTK 4, and WebKitGTK 6.0.
-- **Optional (auto-detected):** `ffmpeg` (4K merging & MP3/FLAC), any BitTorrent engine (`python3-libtorrent`, `qbittorrent-nox`, `transmission-daemon`, `rtorrent`, or `aria2`), `7z` / `unrar` (`.7z`/`.rar` extraction), `libnotify`, and Chrome/Chromium/Brave (strictest Cloudflare Turnstile pages).
+- **Required (Linux):** Python 3.9+, PyGObject (`gi`), GTK 4, and WebKitGTK 6.0.
+- **Required (Windows):** Windows 10/11, Python 3.10+, Microsoft Edge WebView2 Runtime (preinstalled on Windows 11), and `pywebview` (installed automatically via `requirements.txt`).
+- **Optional (auto-detected):** `ffmpeg` (4K merging & MP3/FLAC), any BitTorrent engine (`python3-libtorrent`, `qbittorrent-nox`, `transmission-daemon`, `rtorrent`, or `aria2`), `7z` / `unrar` (`.7z`/`.rar` extraction), `libnotify`, and Chrome/Chromium/Brave/Edge (strictest Cloudflare Turnstile pages).
 - **Verified Distros:** Ubuntu 24.04, Debian 12, Fedora, and Arch Linux.
 
 <details>

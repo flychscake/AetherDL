@@ -10,7 +10,10 @@ import glob
 import hashlib
 import json
 import os
-import pty
+try:
+    import pty
+except ImportError:
+    pty = None  # type: ignore[assignment]
 import re
 import secrets
 import shutil
@@ -33,6 +36,7 @@ import httpx
 
 from .models import GrabbedItem
 from .net_utils import infer_category, sanitize_filename
+from .platform_utils import is_windows, subprocess_background_kwargs
 
 
 DEFAULT_DHT_ENTRY_POINT = "dht.libtorrent.org:25401"
@@ -133,10 +137,40 @@ def _search_prefixes() -> list[str]:
 
 
 def _find_binary(name: str) -> str | None:
-    """Locate an executable on PATH or inside Homebrew, Nix, Guix, ~/.local, Snap, or Flatpak prefixes."""
+    """Locate an executable on PATH or inside platform package/user install prefixes."""
     found = shutil.which(name)
     if found:
         return found
+    if is_windows():
+        exe_name = name if name.lower().endswith(".exe") else f"{name}.exe"
+        pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+        pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        prog_data = os.environ.get("ProgramData", r"C:\ProgramData")
+        home = str(Path.home())
+        win_candidates = [
+            os.path.join(sys.prefix, "Scripts", exe_name),
+            os.path.join(sys.base_prefix, "Scripts", exe_name),
+            os.path.join(home, "scoop", "shims", exe_name),
+            os.path.join(prog_data, "chocolatey", "bin", exe_name),
+            os.path.join(pf, "aria2", exe_name),
+            os.path.join(pf, "qBittorrent", exe_name),
+            os.path.join(pf86, "qBittorrent", exe_name),
+            os.path.join(pf, "Transmission", exe_name),
+            os.path.join(pf86, "Transmission", exe_name),
+        ]
+        if local_app:
+            win_candidates.extend(
+                [
+                    os.path.join(local_app, "Programs", "aria2", exe_name),
+                    os.path.join(local_app, "Programs", "qBittorrent", exe_name),
+                    os.path.join(local_app, "Programs", "Transmission", exe_name),
+                ]
+            )
+        for cand in win_candidates:
+            if os.path.isfile(cand):
+                return cand
+        return None
     extra_bins = [f"{p}/bin/{name}" for p in _search_prefixes()]
     extra_bins.extend(
         [
@@ -282,7 +316,7 @@ def has_transmission() -> bool:
 
 
 def has_rtorrent() -> bool:
-    return _find_binary("rtorrent") is not None
+    return bool(pty is not None and _find_binary("rtorrent") is not None)
 
 
 def has_torrent_engine() -> bool:
@@ -313,6 +347,7 @@ def _probe_binary_version(cmd: list[str], fallback: str = "Installed") -> str:
             text=True,
             stderr=subprocess.STDOUT,
             timeout=2.0,
+            **subprocess_background_kwargs(detached=False),
         )
         first = next((ln.strip() for ln in out.splitlines() if ln.strip()), "")
         m = re.search(r"(\d+\.\d+(?:\.\d+)*)", first)
@@ -886,6 +921,15 @@ def _linux_pdeathsig_preexec() -> Any:
     return _preexec
 
 
+def _daemon_popen_kwargs() -> dict[str, Any]:
+    """Return cross-platform subprocess.Popen kwargs for background BitTorrent daemons."""
+    kwargs = subprocess_background_kwargs(detached=True)
+    preexec = _linux_pdeathsig_preexec()
+    if preexec is not None:
+        kwargs["preexec_fn"] = preexec
+    return kwargs
+
+
 def _looks_like_private_magnet(trackers: str | list[str] | tuple[str, ...]) -> bool:
     """Return True if any tracker URL (or magnet URI) carries a private passkey/authkey/token."""
     if isinstance(trackers, str):
@@ -1150,8 +1194,7 @@ class Aria2RpcManager:
                 cmd,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                start_new_session=True,
-                preexec_fn=_linux_pdeathsig_preexec(),
+                **_daemon_popen_kwargs(),
             )
 
             # Wait briefly for RPC endpoint to listen
@@ -1772,8 +1815,7 @@ class TransmissionRpcManager:
                         cmd,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
-                        start_new_session=True,
-                        preexec_fn=_linux_pdeathsig_preexec(),
+                        **_daemon_popen_kwargs(),
                     )
                 except Exception:
                     shutil.rmtree(self._tmp_dir, ignore_errors=True)
@@ -2105,8 +2147,7 @@ class QBittorrentRpcManager:
                         ],
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
-                        start_new_session=True,
-                        preexec_fn=_linux_pdeathsig_preexec(),
+                        **_daemon_popen_kwargs(),
                     )
                 except Exception:
                     shutil.rmtree(self._tmp_dir, ignore_errors=True)
@@ -2472,6 +2513,8 @@ class RtorrentSessionManager:
                         pass
                     self._pty_master = None
 
+                if pty is None:
+                    raise RuntimeError("rTorrent requires POSIX PTY support and is unavailable on this platform")
                 master_fd, slave_fd = pty.openpty()
                 self._pty_master = master_fd
                 try:
@@ -2480,8 +2523,7 @@ class RtorrentSessionManager:
                         stdin=slave_fd,
                         stdout=slave_fd,
                         stderr=slave_fd,
-                        start_new_session=True,
-                        preexec_fn=_linux_pdeathsig_preexec(),
+                        **_daemon_popen_kwargs(),
                     )
                 except Exception:
                     try:

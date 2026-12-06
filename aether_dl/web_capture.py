@@ -33,7 +33,7 @@ from .net_utils import (
     probe_http,
     sanitize_filename,
 )
-from .platform_utils import data_home
+from .platform_utils import data_home, is_windows, open_url, subprocess_background_kwargs
 from .quotas import host_key_from_url
 
 if TYPE_CHECKING:
@@ -462,7 +462,94 @@ _CAPTURE_BROWSER_DEFS: tuple[tuple[str, str, str, tuple[str, ...], tuple[str, ..
 )
 
 
+_WIN_CAPTURE_BROWSER_PATHS: dict[str, tuple[tuple[str, ...], tuple[tuple[str, ...], ...]]] = {
+    "chrome": (
+        ("chrome.exe",),
+        (
+            ("PF", "Google", "Chrome", "Application", "chrome.exe"),
+            ("PF86", "Google", "Chrome", "Application", "chrome.exe"),
+            ("LOCAL", "Google", "Chrome", "Application", "chrome.exe"),
+        ),
+    ),
+    "chromium": (
+        ("chromium.exe",),
+        (
+            ("LOCAL", "Chromium", "Application", "chrome.exe"),
+            ("PF", "Chromium", "Application", "chrome.exe"),
+        ),
+    ),
+    "brave": (
+        ("brave.exe",),
+        (
+            ("PF", "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+            ("PF86", "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+            ("LOCAL", "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+        ),
+    ),
+    "vivaldi": (
+        ("vivaldi.exe",),
+        (
+            ("LOCAL", "Vivaldi", "Application", "vivaldi.exe"),
+            ("PF", "Vivaldi", "Application", "vivaldi.exe"),
+        ),
+    ),
+    "edge": (
+        ("msedge.exe",),
+        (
+            ("PF86", "Microsoft", "Edge", "Application", "msedge.exe"),
+            ("PF", "Microsoft", "Edge", "Application", "msedge.exe"),
+            ("LOCAL", "Microsoft", "Edge", "Application", "msedge.exe"),
+        ),
+    ),
+    "opera": (
+        ("opera.exe",),
+        (
+            ("LOCAL", "Programs", "Opera", "opera.exe"),
+            ("PF", "Opera", "opera.exe"),
+        ),
+    ),
+}
+
+
+def _browser_id_from_names(names: tuple[str, ...]) -> str:
+    joined = " ".join(names).lower()
+    if "edge" in joined:
+        return "edge"
+    if "brave" in joined:
+        return "brave"
+    if "vivaldi" in joined:
+        return "vivaldi"
+    if "opera" in joined:
+        return "opera"
+    if "chromium" in joined:
+        return "chromium"
+    if "chrome" in joined:
+        return "chrome"
+    return ""
+
+
 def _find_browser_binary(names: tuple[str, ...]) -> str | None:
+    if is_windows():
+        win_spec = _WIN_CAPTURE_BROWSER_PATHS.get(_browser_id_from_names(names))
+        if win_spec:
+            exe_names, templates = win_spec
+            for exe in exe_names:
+                hit = shutil.which(exe)
+                if hit and os.path.isfile(hit):
+                    return hit
+            env_map = {
+                "PF": os.environ.get("ProgramFiles", r"C:\Program Files"),
+                "PF86": os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+                "LOCAL": os.environ.get("LOCALAPPDATA", ""),
+            }
+            for parts in templates:
+                root = env_map.get(parts[0], "")
+                if not root:
+                    continue
+                cand = os.path.join(root, *parts[1:])
+                if os.path.isfile(cand):
+                    return cand
+        return None
     for name in names:
         hit = shutil.which(name)
         if hit and os.access(hit, os.X_OK):
@@ -485,7 +572,7 @@ def _find_browser_binary(names: tuple[str, ...]) -> str | None:
 
 
 def _find_flatpak_app(app_ids: tuple[str, ...]) -> str | None:
-    if not shutil.which("flatpak"):
+    if is_windows() or not shutil.which("flatpak"):
         return None
     roots = (
         Path("/var/lib/flatpak/app"),
@@ -1202,12 +1289,8 @@ class AetherCaptureWindow:
         uri = self.current_uri()
         if not uri or not uri.lower().startswith(("http://", "https://")):
             return
-        opener = shutil.which("xdg-open") or shutil.which("gio")
-        if not opener:
-            return
-        cmd = [opener, "open", uri] if Path(opener).name == "gio" else [opener, uri]
         try:
-            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            open_url(uri)
         except Exception:
             pass
 
@@ -1569,7 +1652,7 @@ class ChromiumCaptureManager:
                 cmd,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                start_new_session=True,
+                **subprocess_background_kwargs(detached=True),
             )
 
             def _reap_failed_proc() -> None:
@@ -2410,7 +2493,7 @@ class CaptureSessionManager:
                     replace_download_id=replace_download_id,
                     unwrap_mode=unwrap_mode,
                 )
-            except Exception:
+            except Exception as exc:
                 # Graceful fallback to in-app WebKitGTK if system Chromium fails to launch
                 if GLib is not None:
                     GLib.idle_add(
@@ -2421,6 +2504,14 @@ class CaptureSessionManager:
                             chromium_spec=None,
                         )
                         or False
+                    )
+                else:
+                    self.bridge.emit(
+                        "toast",
+                        {
+                            "level": "error",
+                            "message": f"Failed to launch capture browser: {exc}",
+                        },
                     )
             finally:
                 with self._lock:

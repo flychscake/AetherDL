@@ -5311,6 +5311,239 @@ class AetherCoreTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_windows_support_portability_and_webview2_shell(self) -> None:
+        """Verify Windows portability helpers, GLib-free Bridge, and mocked WebView2 shell."""
+        import json
+        from unittest.mock import patch
+
+        import aether_dl.bridge as bridge_mod
+        import aether_dl.cookies as cookies_mod
+        import aether_dl.downloader as dl_mod
+        import aether_dl.platform_utils as pu
+        import aether_dl.torrent_engine as te
+        import aether_dl.web_capture as wc
+        from aether_dl.app_window_win import WindowsAetherWindow, _escape_toast_xml
+        from aether_dl.database import Database
+        from aether_dl.net_utils import sanitize_filename
+
+        # 1. Windows fallback for positional FD I/O (_pwrite_fd / _pread_fd without os.pwrite/pread)
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "chunked.bin"
+            total_size = 64 * 1024
+            expected = bytearray(total_size)
+            fd = os.open(str(p), os.O_CREAT | os.O_RDWR | dl_mod._O_BINARY, 0o644)
+            io_lock = threading.Lock()
+            try:
+                os.ftruncate(fd, total_size)
+                with patch.object(dl_mod, "_HAS_PWRITE", False), patch.object(dl_mod, "_HAS_PREAD", False):
+                    def _writer(seg_idx: int) -> None:
+                        off = seg_idx * 8192
+                        chunk = bytes([(seg_idx * 37 + i) & 0xFF for i in range(8192)])
+                        expected[off : off + 8192] = chunk
+                        dl_mod._pwrite_fd(fd, chunk, off, io_lock)
+
+                    threads = [threading.Thread(target=_writer, args=(i,)) for i in range(8)]
+                    for t in threads:
+                        t.start()
+                    for t in threads:
+                        t.join()
+                    head = dl_mod._pread_fd(fd, 8192, 0, io_lock)
+                    tail = dl_mod._pread_fd(fd, 8192, total_size - 8192, io_lock)
+                    self.assertEqual(head, bytes(expected[:8192]))
+                    self.assertEqual(tail, bytes(expected[-8192:]))
+            finally:
+                os.close(fd)
+            self.assertEqual(
+                hashlib.sha256(p.read_bytes()).hexdigest(),
+                hashlib.sha256(bytes(expected)).hexdigest(),
+            )
+
+        # 2. Windows reserved filenames in sanitize_filename
+        self.assertNotEqual(sanitize_filename("CON").upper(), "CON")
+        self.assertTrue(sanitize_filename("NUL.txt").startswith("_"))
+        self.assertTrue(sanitize_filename("COM1.zip").startswith("_"))
+        self.assertTrue(sanitize_filename("lpt9.tar.gz").startswith("_"))
+        self.assertEqual(sanitize_filename("console.zip"), "console.zip")
+
+        # 3. platform_utils Windows paths & subprocess flags
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_local = str(Path(tmp) / "LocalAppData")
+            fake_pf = str(Path(tmp) / "ProgramFiles")
+            seven_z_dir = Path(fake_pf) / "7-Zip"
+            seven_z_dir.mkdir(parents=True)
+            fake_7z = seven_z_dir / "7z.exe"
+            fake_7z.write_bytes(b"MZ")
+            with patch.object(pu.sys, "platform", "win32"), patch.dict(
+                os.environ,
+                {"LOCALAPPDATA": fake_local, "ProgramFiles": fake_pf, "ProgramFiles(x86)": fake_pf},
+                clear=False,
+            ), patch("shutil.which", return_value=None):
+                self.assertTrue(pu.is_windows())
+                self.assertEqual(pu.data_home(), Path(fake_local))
+                self.assertEqual(pu.cache_home(), Path(fake_local) / "aether-dl" / "cache")
+                self.assertEqual(pu.find_7z(), str(fake_7z))
+                kw_det = pu.subprocess_background_kwargs(detached=True)
+                self.assertNotIn("start_new_session", kw_det)
+                self.assertIn("creationflags", kw_det)
+                self.assertEqual(kw_det["creationflags"] & 0x08000000, 0x08000000)
+                kw_fg = pu.subprocess_background_kwargs(detached=False)
+                self.assertNotIn("start_new_session", kw_fg)
+                self.assertEqual(kw_fg["creationflags"], 0x08000000)
+
+        # 4. Windows browser cookie roots & capture browser discovery
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_local = str(Path(tmp) / "Local")
+            fake_roaming = str(Path(tmp) / "Roaming")
+            fake_pf = str(Path(tmp) / "PF")
+            edge_exe = Path(fake_pf) / "Microsoft" / "Edge" / "Application" / "msedge.exe"
+            edge_exe.parent.mkdir(parents=True)
+            edge_exe.write_bytes(b"MZ")
+            with patch.dict(
+                os.environ,
+                {
+                    "LOCALAPPDATA": fake_local,
+                    "APPDATA": fake_roaming,
+                    "ProgramFiles": fake_pf,
+                    "ProgramFiles(x86)": fake_pf,
+                },
+                clear=False,
+            ):
+                win_roots = cookies_mod._build_browser_roots(win=True)
+                self.assertIn("edge", win_roots)
+                self.assertIn("chrome", win_roots)
+                self.assertIn("firefox", win_roots)
+                self.assertTrue(
+                    any("Microsoft" in str(p) and "Edge" in str(p) for p in win_roots["edge"])
+                )
+                with patch.object(wc, "is_windows", return_value=True), patch("shutil.which", return_value=None):
+                    found_edge = wc._find_browser_binary(("microsoft-edge",))
+                    self.assertEqual(found_edge, str(edge_exe))
+                    self.assertIsNone(wc._find_flatpak_app(("com.microsoft.Edge",)))
+
+        # 5. torrent_engine Windows daemon kwargs & PTY guard
+        with patch.object(te, "is_windows", return_value=True), patch.object(
+            te.sys, "platform", "win32"
+        ), patch.object(pu.sys, "platform", "win32"), patch.object(te, "pty", None):
+            self.assertFalse(te.has_rtorrent())
+            dkw = te._daemon_popen_kwargs()
+            self.assertNotIn("start_new_session", dkw)
+            self.assertNotIn("preexec_fn", dkw)
+            self.assertIn("creationflags", dkw)
+
+        # 6. XML toast escaping
+        escaped = _escape_toast_xml("File <1> & 'test' \"ok\"\x01")
+        self.assertNotIn("\x01", escaped)
+        self.assertIn("&lt;1&gt;", escaped)
+        self.assertIn("&amp;", escaped)
+        self.assertIn("&apos;test&apos;", escaped)
+        self.assertIn("&quot;ok&quot;", escaped)
+
+        # 7. GLib-free Bridge & mocked WindowsAetherWindow (Edge WebView2) lifecycle
+        class _FakeEvent:
+            def __init__(self) -> None:
+                self._handlers: list[Any] = []
+
+            def __iadd__(self, fn: Any) -> "_FakeEvent":
+                self._handlers.append(fn)
+                return self
+
+            def fire(self) -> None:
+                for fn in list(self._handlers):
+                    fn()
+
+        class _FakeEvents:
+            def __init__(self) -> None:
+                self.loaded = _FakeEvent()
+                self.closing = _FakeEvent()
+                self.maximized = _FakeEvent()
+                self.restored = _FakeEvent()
+
+        class _FakeWebViewWindow:
+            def __init__(self, **kwargs: Any) -> None:
+                self.kwargs = kwargs
+                self.events = _FakeEvents()
+                self.evaluated: list[str] = []
+                self.eval_event = threading.Event()
+                self.minimized = False
+                self.maximized_state = False
+                self.destroyed = False
+
+            def evaluate_js(self, script: str) -> None:
+                self.evaluated.append(script)
+                self.eval_event.set()
+
+            def minimize(self) -> None:
+                self.minimized = True
+
+            def maximize(self) -> None:
+                self.maximized_state = True
+
+            def restore(self) -> None:
+                self.maximized_state = False
+
+            def destroy(self) -> None:
+                self.destroyed = True
+                self.events.closing.fire()
+
+        class _FakeWebViewMod:
+            FOLDER_DIALOG = 20
+            OPEN_DIALOG = 10
+
+            def __init__(self) -> None:
+                self.created: _FakeWebViewWindow | None = None
+
+            def create_window(self, title: str, **kwargs: Any) -> _FakeWebViewWindow:
+                self.created = _FakeWebViewWindow(title=title, **kwargs)
+                return self.created
+
+            def start(self, **_kwargs: Any) -> None:
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "win_shell.db")
+            fake_wv = _FakeWebViewMod()
+            with patch.object(bridge_mod, "GLib", None):
+                win = WindowsAetherWindow(fake_wv, db=db)
+                try:
+                    wv_win = fake_wv.created
+                    self.assertIsNotNone(wv_win)
+                    assert wv_win is not None
+                    self.assertTrue(wv_win.kwargs.get("frameless"))
+                    self.assertFalse(wv_win.kwargs.get("easy_drag"))
+
+                    # Calls before loaded are buffered, then flushed in order when loaded fires
+                    win.eval_js("window.__bootProbe = 1;")
+                    self.assertEqual(wv_win.evaluated, [])
+                    wv_win.events.loaded.fire()
+                    self.assertEqual(wv_win.evaluated, ["window.__bootProbe = 1;"])
+
+                    # JS -> Python RPC via _WinJsApi.post_message with GLib=None
+                    wv_win.eval_event.clear()
+                    js_api = wv_win.kwargs["js_api"]
+                    js_api.post_message(json.dumps({"reqId": "req_win_1", "action": "window_toggle_maximize", "payload": {}}))
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline:
+                        if any("req_win_1" in s for s in wv_win.evaluated) and any("window_state_changed" in s for s in wv_win.evaluated):
+                            break
+                        time.sleep(0.02)
+                    self.assertTrue(wv_win.maximized_state)
+                    self.assertTrue(any("req_win_1" in s and "onResponse" in s for s in wv_win.evaluated))
+                    self.assertTrue(any("window_state_changed" in s and "true" in s for s in wv_win.evaluated))
+                finally:
+                    win.window_close()
+                    self.assertTrue(win._closed)
+
+        # 8. Frontend bridge & requirements.txt checks
+        repo_root = Path(__file__).resolve().parent.parent
+        app_js = (repo_root / "aether_dl" / "ui" / "app.js").read_text(encoding="utf-8")
+        reqs = (repo_root / "requirements.txt").read_text(encoding="utf-8")
+        self.assertIn("window.pywebview.api.post_message", app_js)
+        self.assertIn("pywebviewready", app_js)
+        self.assertIn("window.chrome.webview.postMessage", app_js)
+        self.assertIn('pywebview>=5.1; sys_platform == "win32"', reqs)
+        self.assertTrue((repo_root / "run.bat").is_file())
+        self.assertTrue((repo_root / "install-windows.ps1").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

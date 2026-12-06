@@ -10,12 +10,15 @@ from __future__ import annotations
 import http.cookiejar
 import os
 import shutil
+import sys
 import threading
 import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from .platform_utils import cache_home, is_windows
 
 try:
     from yt_dlp.cookies import extract_cookies_from_browser
@@ -27,53 +30,73 @@ _CFG = Path(os.environ.get("XDG_CONFIG_HOME") or (_HOME / ".config"))
 _VAR = _HOME / ".var" / "app"
 _SNAP = _HOME / "snap"
 
+
+def _build_browser_roots(*, win: bool | None = None) -> dict[str, tuple[str, str, list[Path]]]:
+    use_win = is_windows() if win is None else win
+    if use_win:
+        local = Path(os.environ.get("LOCALAPPDATA") or (_HOME / "AppData" / "Local"))
+        roaming = Path(os.environ.get("APPDATA") or (_HOME / "AppData" / "Roaming"))
+        return {
+            "firefox": ("firefox", "Firefox", [roaming / "Mozilla" / "Firefox" / "Profiles"]),
+            "librewolf": ("firefox", "LibreWolf", [roaming / "librewolf" / "Profiles"]),
+            "waterfox": ("firefox", "Waterfox", [roaming / "Waterfox" / "Profiles"]),
+            "chrome": ("chrome", "Google Chrome", [local / "Google" / "Chrome" / "User Data"]),
+            "chromium": ("chromium", "Chromium", [local / "Chromium" / "User Data"]),
+            "brave": ("brave", "Brave", [local / "BraveSoftware" / "Brave-Browser" / "User Data"]),
+            "edge": ("edge", "Microsoft Edge", [local / "Microsoft" / "Edge" / "User Data"]),
+            "vivaldi": ("vivaldi", "Vivaldi", [local / "Vivaldi" / "User Data"]),
+            "opera": ("opera", "Opera", [roaming / "Opera Software" / "Opera Stable"]),
+        }
+    return {
+        "firefox": ("firefox", "Firefox", [
+            _CFG / "mozilla" / "firefox",  # Firefox 147+
+            _VAR / "org.mozilla.firefox" / "config" / "mozilla" / "firefox",
+            _HOME / ".mozilla" / "firefox",
+            _VAR / "org.mozilla.firefox" / ".mozilla" / "firefox",
+            _SNAP / "firefox" / "common" / ".mozilla" / "firefox",
+        ]),
+        "librewolf": ("firefox", "LibreWolf", [
+            _CFG / "librewolf" / "librewolf",
+            _VAR / "io.gitlab.librewolf-community" / "config" / "librewolf" / "librewolf",
+            _HOME / ".librewolf",
+            _VAR / "io.gitlab.librewolf-community" / ".librewolf",
+        ]),
+        "waterfox": ("firefox", "Waterfox", [
+            _HOME / ".waterfox",
+            _VAR / "net.waterfox.waterfox" / ".waterfox",
+        ]),
+        "chrome": ("chrome", "Google Chrome", [
+            _CFG / "google-chrome",
+            _VAR / "com.google.Chrome" / "config" / "google-chrome",
+            _VAR / "com.google.ChromeDev" / "config" / "google-chrome-unstable",
+        ]),
+        "chromium": ("chromium", "Chromium", [
+            _CFG / "chromium",
+            _VAR / "org.chromium.Chromium" / "config" / "chromium",
+            _VAR / "io.github.ungoogled_software.ungoogled_chromium" / "config" / "chromium",
+            _SNAP / "chromium" / "common" / "chromium",
+        ]),
+        "brave": ("brave", "Brave", [
+            _CFG / "BraveSoftware" / "Brave-Browser",
+            _VAR / "com.brave.Browser" / "config" / "BraveSoftware" / "Brave-Browser",
+        ]),
+        "edge": ("edge", "Microsoft Edge", [
+            _CFG / "microsoft-edge",
+            _VAR / "com.microsoft.Edge" / "config" / "microsoft-edge",
+        ]),
+        "vivaldi": ("vivaldi", "Vivaldi", [
+            _CFG / "vivaldi",
+            _VAR / "com.vivaldi.Vivaldi" / "config" / "vivaldi",
+        ]),
+        "opera": ("opera", "Opera", [
+            _CFG / "opera",
+            _VAR / "com.opera.Opera" / "config" / "opera",
+        ]),
+    }
+
+
 # key -> (yt-dlp browser name, label, candidate profile roots)
-BROWSERS: dict[str, tuple[str, str, list[Path]]] = {
-    "firefox": ("firefox", "Firefox", [
-        _CFG / "mozilla" / "firefox",  # Firefox 147+
-        _VAR / "org.mozilla.firefox" / "config" / "mozilla" / "firefox",
-        _HOME / ".mozilla" / "firefox",
-        _VAR / "org.mozilla.firefox" / ".mozilla" / "firefox",
-        _SNAP / "firefox" / "common" / ".mozilla" / "firefox",
-    ]),
-    "librewolf": ("firefox", "LibreWolf", [
-        _CFG / "librewolf" / "librewolf",
-        _VAR / "io.gitlab.librewolf-community" / "config" / "librewolf" / "librewolf",
-        _HOME / ".librewolf",
-        _VAR / "io.gitlab.librewolf-community" / ".librewolf",
-    ]),
-    "waterfox": ("firefox", "Waterfox", [
-        _HOME / ".waterfox",
-        _VAR / "net.waterfox.waterfox" / ".waterfox",
-    ]),
-    "chrome": ("chrome", "Google Chrome", [
-        _CFG / "google-chrome",
-        _VAR / "com.google.Chrome" / "config" / "google-chrome",
-        _VAR / "com.google.ChromeDev" / "config" / "google-chrome-unstable",
-    ]),
-    "chromium": ("chromium", "Chromium", [
-        _CFG / "chromium",
-        _VAR / "org.chromium.Chromium" / "config" / "chromium",
-        _VAR / "io.github.ungoogled_software.ungoogled_chromium" / "config" / "chromium",
-        _SNAP / "chromium" / "common" / "chromium",
-    ]),
-    "brave": ("brave", "Brave", [
-        _CFG / "BraveSoftware" / "Brave-Browser",
-        _VAR / "com.brave.Browser" / "config" / "BraveSoftware" / "Brave-Browser",
-    ]),
-    "edge": ("edge", "Microsoft Edge", [
-        _CFG / "microsoft-edge",
-        _VAR / "com.microsoft.Edge" / "config" / "microsoft-edge",
-    ]),
-    "vivaldi": ("vivaldi", "Vivaldi", [
-        _CFG / "vivaldi",
-        _VAR / "com.vivaldi.Vivaldi" / "config" / "vivaldi",
-    ]),
-    "opera": ("opera", "Opera", [
-        _CFG / "opera",
-        _VAR / "com.opera.Opera" / "config" / "opera",
-    ]),
-}
+BROWSERS: dict[str, tuple[str, str, list[Path]]] = _build_browser_roots()
 
 VALID_SOURCES = ("none", "file", *BROWSERS.keys())
 CACHE_TTL_SECONDS = 120
@@ -94,12 +117,13 @@ _cache: dict[tuple[str, str], tuple[float, float, CookieResult]] = {}
 
 
 def _cache_dir() -> Path:
-    base = Path(os.environ.get("XDG_CACHE_HOME") or (_HOME / ".cache")) / "aether-dl"
+    base = cache_home()
     base.mkdir(parents=True, exist_ok=True)
-    try:
-        base.chmod(0o700)
-    except OSError:
-        pass
+    if not is_windows():
+        try:
+            base.chmod(0o700)
+        except OSError:
+            pass
     return base
 
 
